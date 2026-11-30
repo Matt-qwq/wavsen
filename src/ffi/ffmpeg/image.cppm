@@ -28,6 +28,15 @@ using namespace rstd::prelude;
 namespace wavsen::ffi::ffmpeg
 {
 
+export auto image_is_srgb(const AVFrame& frame, bool assume_unmarked) -> bool {
+    if (av_frame_get_side_data(&frame, AV_FRAME_DATA_ICC_PROFILE)) return false;
+    const bool primaries = frame.color_primaries == AVCOL_PRI_BT709 ||
+                           (assume_unmarked && frame.color_primaries == AVCOL_PRI_UNSPECIFIED);
+    const bool transfer  = frame.color_trc == AVCOL_TRC_IEC61966_2_1 ||
+                           (assume_unmarked && frame.color_trc == AVCOL_TRC_UNSPECIFIED);
+    return primaries && transfer;
+}
+
 export class ImageScaler {
 public:
     ImageScaler()                                      = default;

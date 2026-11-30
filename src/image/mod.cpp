@@ -18,7 +18,8 @@ namespace wavsen::image
 {
 namespace
 {
-void resize_associated_rgba(const Pixels& source, int sw, int sh, Pixels& target, int w, int h) {
+template<bool Straight = false>
+void resize_rgba(const Pixels& source, int sw, int sh, Pixels& target, int w, int h) {
     const auto* source_data   = source.data();
     auto*       target_data   = target.data_mut();
     const auto  source_stride = rstd::size_t(sw) * 4;
@@ -40,11 +41,22 @@ void resize_associated_rgba(const Pixels& source, int sw, int sh, Pixels& target
             const auto* top_right    = top_row + right;
             const auto* bottom_left  = bottom_row + left;
             const auto* bottom_right = bottom_row + right;
-            for (int c = 0; c < 4; ++c) {
-                double top    = double(top_left[c]) * (1 - fx) + double(top_right[c]) * fx;
-                double bottom = double(bottom_left[c]) * (1 - fx) + double(bottom_right[c]) * fx;
-                out[c]        = static_cast<rstd::uint8_t>(top * (1 - fy) + bottom * fy + 0.5);
+            auto interpolate = [&](double tl, double tr, double bl, double br) {
+                return (tl * (1 - fx) + tr * fx) * (1 - fy) + (bl * (1 - fx) + br * fx) * fy;
+            };
+            const auto alpha = interpolate(top_left[3], top_right[3], bottom_left[3], bottom_right[3]);
+            for (int c = 0; c < 3; ++c) {
+                double value;
+                if constexpr (Straight)
+                    value = alpha > 0 ? interpolate(double(top_left[c]) * top_left[3],
+                                                     double(top_right[c]) * top_right[3],
+                                                     double(bottom_left[c]) * bottom_left[3],
+                                                     double(bottom_right[c]) * bottom_right[3]) / alpha : 0;
+                else
+                    value = interpolate(top_left[c], top_right[c], bottom_left[c], bottom_right[c]);
+                out[c] = static_cast<rstd::uint8_t>(value + 0.5);
             }
+            out[3] = static_cast<rstd::uint8_t>(alpha + 0.5);
             out += 4;
         }
     }
@@ -93,6 +105,9 @@ auto Cancellation::make() -> Result<Cancellation, Error> {
 struct MemoryReader {
     Pixels pixels;
 };
+struct BytesReader {
+    rstd::bytes::Bytes bytes;
+};
 } // namespace wavsen::image
 
 namespace rstd
@@ -106,6 +121,18 @@ struct Impl<io::ReadAt, wavsen::image::MemoryReader>
         auto count = target.capacity().min(pixels.size() - usize(offset.to_primitive()));
         target.append(slice<u8>::from_raw_parts(
             reinterpret_cast<const byte*>(pixels.data()) + offset.to_primitive(), count));
+        return Ok(empty {});
+    }
+};
+template<>
+struct Impl<io::ReadAt, wavsen::image::BytesReader>
+    : DefaultInImpl<io::ReadAt, wavsen::image::BytesReader> {
+    auto read_buf_at(io::BorrowedCursor target, u64 offset) const -> io::Result<empty> {
+        const auto& bytes = this->self().bytes;
+        if (offset >= u64(bytes.len().to_primitive())) return Ok(empty {});
+        const auto first = usize(offset.to_primitive());
+        const auto count = target.capacity().min(bytes.len() - first);
+        target.append(slice<u8>::from_raw_parts(bytes.as_slice().as_raw_ptr() + first.to_primitive(), count));
         return Ok(empty {});
     }
 };
@@ -128,6 +155,14 @@ auto Source::file(ref<rstd::path::Path> path) -> Result<Source, Error> {
 auto Source::memory(Pixels pixels, ref<str> name) -> Result<Source, Error> {
     auto length = u64(pixels.size().to_primitive());
     auto owner  = rstd::io::SharedReadAt::try_make(MemoryReader { rstd::move(pixels) });
+    if (owner.is_err()) return Err(Error::ResourceLimit);
+    auto range = rstd::io::ReadRange::make(owner.unwrap_unchecked(), u64(), length);
+    if (range.is_err()) return Err(Error::InvalidInput);
+    return Ok(Source(range.unwrap_unchecked(), String::make(name)));
+}
+auto Source::memory(rstd::bytes::Bytes bytes, ref<str> name) -> Result<Source, Error> {
+    auto length = u64(bytes.len().to_primitive());
+    auto owner = rstd::io::SharedReadAt::try_make(BytesReader { rstd::move(bytes) });
     if (owner.is_err()) return Err(Error::ResourceLimit);
     auto range = rstd::io::ReadRange::make(owner.unwrap_unchecked(), u64(), length);
     if (range.is_err()) return Err(Error::InvalidInput);
@@ -467,6 +502,9 @@ auto ImageSession::next(DecodeRequest request) -> Result<Option<DecodedImage>, E
         return Err(Error::ResourceLimit);
     s.metadata.width  = u32(sw);
     s.metadata.height = u32(sh);
+    const bool straight = request.output == DecodeOutput::StraightSrgb;
+    if (straight && ! ffi::ffmpeg::image_is_srgb(*s.frame.get(), request.assume_unmarked_srgb))
+        return Err(Error::Unsupported);
     u64 width(request.width.to_primitive()), height(request.height.to_primitive());
     if (width == u64() && height == u64()) {
         width  = u64(sw);
@@ -495,6 +533,7 @@ auto ImageSession::next(DecodeRequest request) -> Result<Option<DecodedImage>, E
         width  = (width * max_height / height).max(u64(1));
         height = max_height;
     }
+    if (width * height * u64(4) > s.limits.output_bytes) return Err(Error::ResourceLimit);
     int w = static_cast<int>(width.to_primitive()), h = static_cast<int>(height.to_primitive());
     const bool premultiplied_resize =
         (w != sw || h != sh) && ffi::ffmpeg::image_has_alpha(s.frame.get());
@@ -516,6 +555,10 @@ auto ImageSession::next(DecodeRequest request) -> Result<Option<DecodedImage>, E
     for (int y = 0; y < converted_h; ++y) {
         const auto* input  = pixels->data() + rstd::size_t(y) * stride;
         auto*       output = pixels->data_mut() + rstd::size_t(y) * row_bytes.to_primitive();
+        if (straight) {
+            if (output != input) __builtin_memmove(output, input, row_bytes.to_primitive());
+            continue;
+        }
         for (int x = 0; x < converted_w; ++x) {
             const auto alpha = input[3];
             for (int channel = 0; channel < 3; ++channel)
@@ -530,7 +573,10 @@ auto ImageSession::next(DecodeRequest request) -> Result<Option<DecodedImage>, E
         // Filter associated color; transparent RGB must not bleed into visible edges.
         auto scaled = Pixels::allocate(s.budget.clone(), usize(w) * usize(h) * usize(4));
         if (scaled.is_err()) return Err(scaled.unwrap_err_unchecked());
-        resize_associated_rgba(*pixels, sw, sh, *scaled, w, h);
+        if (straight)
+            resize_rgba<true>(*pixels, sw, sh, *scaled, w, h);
+        else
+            resize_rgba(*pixels, sw, sh, *scaled, w, h);
         pixels = rstd::move(scaled);
     }
     double duration = static_cast<double>(ffi::ffmpeg::image_frame_duration(s.frame.get())) *
@@ -893,7 +939,7 @@ auto preview(const StillImage& input, u32 max_width, u32 max_height, Budget budg
     if (source.is_err()) return Err(source.unwrap_err_unchecked());
     auto pixels = Pixels::allocate(budget.clone(), usize(dw) * usize(dh) * usize(4));
     if (pixels.is_err()) return Err(pixels.unwrap_err_unchecked());
-    resize_associated_rgba(*source, w, h, *pixels, dw, dh);
+    resize_rgba(*source, w, h, *pixels, dw, dh);
     for (usize i {}; i < pixels->size(); i += usize(4)) {
         auto* p = pixels->data_mut() + i.to_primitive();
         if (p[3])

@@ -65,6 +65,7 @@ class Source {
 public:
     static auto file(ref<rstd::path::Path>) -> Result<Source, Error>;
     static auto memory(Pixels, ref<str> name = {}) -> Result<Source, Error>;
+    static auto memory(rstd::bytes::Bytes, ref<str> name = {}) -> Result<Source, Error>;
     static auto reader(rstd::io::ReadRange range) -> Source { return Source(rstd::move(range)); }
     auto        clone() const -> Source { return Source(range_.clone(), name_.clone()); }
     auto        name() const -> ref<str> { return name_.as_str(); }
@@ -86,6 +87,12 @@ enum class ResizeMode
     Cover
 };
 
+enum class DecodeOutput
+{
+    PremultipliedRgba8,
+    StraightSrgb
+};
+
 struct DecodeRequest {
     // Zero dimensions keep the source aspect ratio; both zero preserve source size.
     u32        width;
@@ -94,6 +101,8 @@ struct DecodeRequest {
     // Optional output bounds, applied proportionally without enlarging; zero is unbounded.
     u32 max_width;
     u32 max_height;
+    DecodeOutput output { DecodeOutput::PremultipliedRgba8 };
+    bool assume_unmarked_srgb {};
 };
 
 struct DecodedImage {
@@ -103,7 +112,7 @@ struct DecodedImage {
     u32    stride;
     u64    index;
     u64    duration_us;
-    // Rows are packed premultiplied RGBA8; the allocation can include trailing padding.
+    // RGBA8 rows follow the requested output contract; the allocation can include tail padding.
 };
 
 enum class PixelFormat
