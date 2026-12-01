@@ -15,6 +15,7 @@ import wavsen.ffi.corevideo;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
+using rstd::ffi::CStr;
 using rstd::sync::atomic::Atomic;
 using rstd::sync::atomic::Ordering;
 
@@ -110,7 +111,20 @@ AVPixelFormat get_format_prefer_vaapi(AVCodecContext* cctx, const AVPixelFormat*
 /* Best-effort AV_HWDEVICE_TYPE_VAAPI context. FFmpeg owns the libva
  * VADisplay; we hand it the selected Vulkan device's render-node path.
  * Returns NULL on any failure with *err populated. */
-AVBufferRef* make_vaapi_hwdevice(const String& render_node, Error* err) {
+AVBufferRef* make_vaapi_hwdevice(const Producer& producer, const String& render_node, Error* err) {
+    // Importing VA-API DRM PRIME frames requires explicit DRM modifier support on the VkDevice.
+    const auto modifier_ext = CStr::from_ptr(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+    bool       has_modifier = false;
+    for (const char* extension : producer.enabled_device_extensions()) {
+        if (extension && CStr::from_ptr(extension).to_bytes() == modifier_ext.to_bytes()) {
+            has_modifier = true;
+            break;
+        }
+    }
+    if (! has_modifier) {
+        fail(err, "VK_EXT_image_drm_format_modifier unavailable; VA-API import unsupported"_str);
+        return nullptr;
+    }
     if (render_node.is_empty()) {
         fail(err, "VAAPI requires the selected Vulkan device's render node"_str);
         return nullptr;
@@ -135,28 +149,6 @@ String resolve_render_node(const Producer& producer, const OpenOpts& opts) {
     if (! opts.render_node.is_empty()) return opts.render_node.clone();
     auto node = producer.drm_render_node();
     return node.is_some() ? rstd::move(node).unwrap() : String {};
-}
-
-/* The VA-API path imports DRM PRIME surfaces into Vulkan using
- * VkImageDrmFormatModifierExplicitCreateInfoEXT, which is only valid when
- * VK_EXT_image_drm_format_modifier is enabled. Without it (e.g. Polaris/GFX8
- * on RADV) the import is undefined behaviour and shows up as garbled output
- * with no error, so VA-API must not be selected on such devices. */
-bool producer_supports_drm_modifiers(const Producer& producer) {
-    const char* want = "VK_EXT_image_drm_format_modifier";
-    auto exts = producer.enabled_device_extensions();
-    for (usize i {}; i < exts.len(); ++i) {
-        const char* ext = exts[i];
-        if (ext == nullptr) continue;
-        const char* a = ext;
-        const char* b = want;
-        while (*a != '\0' && *a == *b) {
-            ++a;
-            ++b;
-        }
-        if (*a == '\0' && *b == '\0') return true;
-    }
-    return false;
 }
 
 const char* hw_accel_name(HwAccel accel) {
@@ -763,13 +755,8 @@ auto VideoDecoder::open_with_vk(ref<str> path, u32 target_width, u32 target_heig
             kind = FrameKind::VulkanShared;
         } else if (order[i] == HwAccel::Vaapi) {
 #if LITO_FEAT_VAAPI && ! defined(__APPLE__)
-            if (! producer_supports_drm_modifiers(producer)) {
-                local_err.message = String::make(
-                    "VK_EXT_image_drm_format_modifier unavailable; VA-API import unsupported"_str);
-            } else {
-                hwd  = make_vaapi_hwdevice(render_node, &local_err);
-                kind = FrameKind::VaapiDrm;
-            }
+            hwd  = make_vaapi_hwdevice(producer, render_node, &local_err);
+            kind = FrameKind::VaapiDrm;
 #else
             local_err.message = String::make("wavsen built without VAAPI support"_str);
 #endif
@@ -903,13 +890,8 @@ auto VideoDecoder::open_from_stream(InputStreamFactory make_stream, u32 target_w
             kind = FrameKind::VulkanShared;
         } else if (order[i] == HwAccel::Vaapi) {
 #if LITO_FEAT_VAAPI && ! defined(__APPLE__)
-            if (! producer_supports_drm_modifiers(*producer)) {
-                local_err.message = String::make(
-                    "VK_EXT_image_drm_format_modifier unavailable; VA-API import unsupported"_str);
-            } else {
-                hwd  = make_vaapi_hwdevice(render_node, &local_err);
-                kind = FrameKind::VaapiDrm;
-            }
+            hwd  = make_vaapi_hwdevice(*producer, render_node, &local_err);
+            kind = FrameKind::VaapiDrm;
 #else
             local_err.message = String::make("wavsen built without VAAPI support"_str);
 #endif
